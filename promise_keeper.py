@@ -49,6 +49,11 @@ class PromiseKeeper:
         self._auto_stop_monitor: Optional[_PromiseKeeperAutoStopMonitor] = None
         self._stop_event = Event()
         if iterator is not None:
+            # Start the pool up front so that is_running() is True as soon as
+            # the constructor returns, regardless of when the interpreter gets
+            # around to scheduling the pump's first submit_promise() call.
+            if self._auto_start:
+                self.start()
             self._iterator_pump = _PromiseIteratorPump(self, iterator)
             self._iterator_pump.start()
 

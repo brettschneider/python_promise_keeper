@@ -125,3 +125,20 @@ rather than having to poll the promises to see when they're done.
     while pk.is_running():
         pass
 
+
+Development
+-----------
+
+This project uses [uv](https://docs.astral.sh/uv/) for dependency and
+environment management.  The pinned interpreter and locked dependencies live in
+`.python-version` and `uv.lock`, so setting up is a single command:
+
+    uv sync
+
+Run the test suite (with coverage and JUnit reports):
+
+    ./run-tests.sh
+
+Build the source distribution and wheel into `dist/`:
+
+    uv build

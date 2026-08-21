@@ -2,4 +2,6 @@
 
 export PYTHONDONTWRITEBYTECODE=1
 rm -r .coverage 2> /dev/null
-pytest --cov=. --junitxml=test_results.xml -v && coverage html && coverage xml
+uv run pytest --cov=. --junitxml=test_results.xml -v \
+    && uv run coverage html \
+    && uv run coverage xml

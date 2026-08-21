@@ -12,12 +12,18 @@ authors = [
 description = "A simple async processing helper"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Operating System :: OS Independent",
     "Development Status :: 5 - Production/Stable",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-cov",
 ]
 
 [tool.setuptools]
@@ -26,3 +32,11 @@ py-modules=['promise_keeper']
 [project.urls]
 "Homepage" = "https://github.com/brettschneider/python_promise_keeper"
 "Bug Tracker" = "https://github.com/brettschneider/python_promise_keeper/issues"
+
+[tool.coverage.run]
+branch = true
+omit = ["tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
