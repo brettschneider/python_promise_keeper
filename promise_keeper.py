@@ -23,10 +23,13 @@ execution for the developer.  Sample usage:
 
 from typing import List, Any, Dict, Callable, Optional
 
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 from queue import Queue, Empty
 from datetime import datetime, timedelta
 from time import sleep
+
+
+_WORKER_POLL_INTERVAL = 0.05
 
 
 class PromiseKeeper:
@@ -48,14 +51,22 @@ class PromiseKeeper:
         self._auto_stop = auto_stop
         self._auto_stop_monitor: Optional[_PromiseKeeperAutoStopMonitor] = None
         self._stop_event = Event()
+        # Guards _threads, _stop_event and _auto_stop_monitor so that start(),
+        # stop() and the auto-start in submit_promise() are atomic.  Re-entrant
+        # because submit_promise() calls start() while holding it.
+        self._state_lock = RLock()
+        self._iterator_pump: Optional[_PromiseIteratorPump] = None
         if iterator is not None:
             # Start the pool up front so that is_running() is True as soon as
             # the constructor returns, regardless of when the interpreter gets
             # around to scheduling the pump's first submit_promise() call.
-            if self._auto_start:
-                self.start()
-            self._iterator_pump = _PromiseIteratorPump(self, iterator)
-            self._iterator_pump.start()
+            # Hold the lock so the auto-stop monitor never observes a running
+            # keeper whose pump hasn't been started yet.
+            with self._state_lock:
+                if self._auto_start:
+                    self.start()
+                self._iterator_pump = _PromiseIteratorPump(self, iterator)
+                self._iterator_pump.start()
 
     def submit(
         self, task, args: List[Any] = None, kwargs: Dict = None, notify=None
@@ -76,44 +87,72 @@ class PromiseKeeper:
         if not isinstance(promise, Promise):
             raise TypeError("submit_promise requires a Promise argument")
         self._work_queue.put(promise)
-        if self._auto_start and not self.is_running():
-            self.start()
+        if self._auto_start:
+            with self._state_lock:
+                if not self.is_running():
+                    self.start()
 
     def start(self) -> None:
         """
         Start the PromiseKeeper
         """
-        if self.is_running():
-            raise PromiseKeeperStateError("PromiseKeeper already running.")
-        self._threads = [
-            _PromiseWorkerThread(self._work_queue, self._stop_event, self)
-            for _ in range(self._number_threads)
-        ]
-        [t.start() for t in self._threads]  # pylint: disable=expression-not-assigned
-        if self._auto_stop:
-            self._auto_stop_monitor = _PromiseKeeperAutoStopMonitor(
-                self._work_queue, self
-            )
-            self._auto_stop_monitor.start()
+        with self._state_lock:
+            if self.is_running():
+                raise PromiseKeeperStateError("PromiseKeeper already running.")
+            # Each run gets its own stop event: a previous stop() leaves the old
+            # one set, and reusing it would make new workers exit immediately.
+            self._stop_event = Event()
+            self._threads = [
+                _PromiseWorkerThread(self._work_queue, self._stop_event, self)
+                for _ in range(self._number_threads)
+            ]
+            [t.start() for t in self._threads]  # pylint: disable=expression-not-assigned
+            if self._auto_stop:
+                self._auto_stop_monitor = _PromiseKeeperAutoStopMonitor(
+                    self._work_queue, self, self._stop_event
+                )
+                self._auto_stop_monitor.start()
 
     def stop(self, block: bool = True) -> None:
         """
         Stop the PromiseKeeper.  If block is True (defaut), then this method
         will block until all running tasks complete.
         """
-        if not self.is_running():
-            raise PromiseKeeperStateError("PromiseKeeper isn't running.")
-        self._stop_event.set()
+        with self._state_lock:
+            if not self.is_running():
+                raise PromiseKeeperStateError("PromiseKeeper isn't running.")
+            threads = self._stop_locked()
+        # Join outside the lock: a worker finishing a then_do() chain calls
+        # submit_promise(), which needs the lock.
         if block:
-            [t.join() for t in self._threads]  # pylint: disable=expression-not-assigned
+            [t.join() for t in threads]  # pylint: disable=expression-not-assigned
+
+    def _stop_locked(self) -> List[Thread]:
+        """Signal the current workers to stop.  Caller must hold _state_lock."""
+        threads = self._threads
+        self._stop_event.set()
         self._threads = []
         self._auto_stop_monitor = None
+        return threads
+
+    def _stop_if_current(self, stop_event: Event) -> None:
+        """
+        Called by the auto-stop monitor.  Only stops the run the monitor was
+        started for, so it is a no-op if the user already stopped (or stopped
+        and restarted) the keeper in the meantime.
+        """
+        with self._state_lock:
+            if self._stop_event is not stop_event or not self.is_running():
+                return
+            threads = self._stop_locked()
+        [t.join() for t in threads]  # pylint: disable=expression-not-assigned
 
     def is_running(self) -> bool:
         """
         Indicates if the PromiseKeeper has been started.
         """
-        return len(self._threads) > 0
+        with self._state_lock:
+            return len(self._threads) > 0
 
 
 class _PromiseWorkerThread(Thread):
@@ -128,7 +167,9 @@ class _PromiseWorkerThread(Thread):
     def run(self) -> None:
         while not self._stop_event.is_set():
             try:
-                promise = self._work_queue.get_nowait()
+                # Block briefly instead of spinning on get_nowait(): without the
+                # GIL a spinning worker burns a full core for nothing.
+                promise = self._work_queue.get(timeout=_WORKER_POLL_INTERVAL)
             except Empty:
                 continue
             promise._set_started_on(datetime.now())  # pylint: disable=protected-access
@@ -159,15 +200,26 @@ class _PromiseKeeperAutoStopMonitor(Thread):
     PromiseKeeper.
     """
 
-    def __init__(self, work_queue: Queue, promise_keeper: PromiseKeeper) -> None:
+    def __init__(
+        self, work_queue: Queue, promise_keeper: PromiseKeeper, stop_event: Event
+    ) -> None:
         Thread.__init__(self)
         self._work_queue = work_queue
         self._promise_keeper = promise_keeper
+        self._stop_event = stop_event
 
     def run(self) -> None:
         sleep(0.1)
-        self._work_queue.join()
-        self._promise_keeper.stop()
+        while True:
+            self._work_queue.join()
+            # An empty queue doesn't mean we're done if an iterator is still
+            # producing promises: wait for it, then drain the queue again.
+            with self._promise_keeper._state_lock:  # pylint: disable=protected-access
+                pump = self._promise_keeper._iterator_pump  # pylint: disable=protected-access
+            if pump is None or not pump.is_alive():
+                break
+            pump.join()
+        self._promise_keeper._stop_if_current(self._stop_event)  # pylint: disable=protected-access
 
 
 class _PromiseIteratorPump(Thread):

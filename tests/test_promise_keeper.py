@@ -162,3 +162,99 @@ def test_then_do():
     while not p.is_ready():
         pass
     assert p.get_result() == -30
+
+
+def _wait_until_stopped(pk, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while pk.is_running():
+        if time.monotonic() > deadline:
+            pytest.fail("PromiseKeeper did not stop in time (hung?)")
+        sleep(0.01)
+
+
+def test_should_restart_after_auto_stop():
+    """A keeper that auto-stopped must still process later submissions."""
+    pk = PromiseKeeper()
+    first = pk.submit(lambda: 1)
+    _wait_until_stopped(pk)
+    assert first.get_result() == 1
+
+    second = pk.submit(lambda: 2)
+    _wait_until_stopped(pk)
+    assert second.get_result() == 2
+
+
+def test_should_restart_after_manual_stop():
+    """stop() followed by start() must give a working pool again."""
+    pk = PromiseKeeper(auto_stop=False)
+    pk.submit(lambda: None)
+    pk.stop()
+    pk.start()
+    p = pk.submit(lambda: 42)
+    deadline = time.monotonic() + 5
+    while not p.is_ready() and time.monotonic() < deadline:
+        sleep(0.01)
+    pk.stop()
+    assert p.get_result() == 42
+
+
+def test_should_wait_for_slow_iterator():
+    """Auto-stop must not fire while the iterator is still producing."""
+    produced = []
+
+    def generator():
+        for i in range(3):
+            sleep(0.2)  # longer than the auto-stop grace period
+            p = Promise(lambda x: x * 10, [i])
+            produced.append(p)
+            yield p
+
+    pk = PromiseKeeper(iterator=generator())
+    _wait_until_stopped(pk)
+    assert [p.get_result() for p in produced] == [0, 10, 20]
+
+
+def test_concurrent_submits_should_not_double_start():
+    """Many threads submitting at once must not race on start()."""
+    from threading import Thread, Barrier
+
+    for _ in range(20):
+        pk = PromiseKeeper(number_threads=2)
+        barrier = Barrier(8)
+        errors, promises = [], []
+
+        def submitter():
+            barrier.wait()
+            try:
+                promises.append(pk.submit(lambda: 1))
+            except Exception as exp:  # pragma: no cover - failure path
+                errors.append(exp)
+
+        threads = [Thread(target=submitter) for _ in range(8)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        _wait_until_stopped(pk)
+        assert errors == []
+        assert all(p.get_result() == 1 for p in promises)
+
+
+def test_stop_should_not_raise_when_already_auto_stopped():
+    """Manual stop racing the auto-stop monitor must not crash the monitor."""
+    import threading
+
+    monitor_errors = []
+    old_hook = threading.excepthook
+    threading.excepthook = lambda args: monitor_errors.append(args.exc_value)
+    try:
+        for _ in range(10):
+            pk = PromiseKeeper()
+            pk.submit(lambda: None)
+            sleep(0.1)
+            try:
+                pk.stop()
+            except Exception:
+                pass  # user-side race is acceptable; monitor crash is not
+            sleep(0.15)
+    finally:
+        threading.excepthook = old_hook
+    assert monitor_errors == []
